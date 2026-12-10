@@ -2,6 +2,7 @@
 <html>
   <head>
     <meta charset="UTF-8" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
       :root {
@@ -70,7 +71,7 @@
         color: var(--white);
       }
       .header p {
-        font-size: 10.5px;
+        font-size: 12px;
         opacity: 0.85;
         font-weight: 600;
         text-transform: uppercase;
@@ -124,7 +125,7 @@
         line-height: 1.1;
       }
       .stat-label {
-        font-size: 10px;
+        font-size: 12px;
         color: var(--slate-500);
         font-weight: 700;
         text-transform: uppercase;
@@ -163,11 +164,11 @@
         margin-bottom: 2px;
       }
       .campaign-info p {
-        font-size: 11px;
+        font-size: 12px;
         color: var(--slate-500);
       }
       .badge-chip {
-        font-size: 10px;
+        font-size: 12px;
         font-weight: 700;
         text-transform: uppercase;
         background: #e0f2fe;
@@ -189,7 +190,7 @@
         justify-content: space-between;
       }
       .quota-label {
-        font-size: 11px;
+        font-size: 12px;
         font-weight: 700;
         color: #166534;
         text-transform: uppercase;
@@ -231,7 +232,7 @@
         display: grid;
         grid-template-columns: 1fr 1fr;
         gap: 6px;
-        font-size: 11px;
+        font-size: 12px;
       }
       .legend-item {
         display: flex;
@@ -263,7 +264,7 @@
         color: var(--slate-900);
       }
       .activity-meta {
-        font-size: 10.5px;
+        font-size: 12px;
         color: var(--slate-500);
         display: flex;
         justify-content: space-between;
@@ -355,6 +356,21 @@
       @keyframes spin {
         to { transform: rotate(360deg); }
       }
+    
+      /* Accessibility: visible keyboard focus + respect reduced-motion preference */
+      button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible,
+      textarea:focus-visible, [tabindex]:focus-visible {
+        outline: 2px solid var(--secondary, #1d71b8);
+        outline-offset: 2px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+          scroll-behavior: auto !important;
+        }
+      }
     </style>
   </head>
   <body>
@@ -384,7 +400,7 @@
     <div class="quota-card">
       <div>
         <div class="quota-label">⚡ Cuota Gmail Restante</div>
-        <div style="font-size: 11px; color: #166534;">Límite diario de envío</div>
+        <div style="font-size: 12px; color: #166534;">Límite diario de envío</div>
       </div>
       <div class="quota-number" id="stat-quota">--</div>
     </div>
@@ -422,7 +438,7 @@
 
     <!-- Distribution Bar Card -->
     <div class="progress-container">
-      <div style="display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; color: var(--slate-600);">
+      <div style="display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; color: var(--slate-600);">
         <span>Distribución</span>
         <span id="stat-summary-pct">0% procesado</span>
       </div>
@@ -528,6 +544,7 @@
         document.getElementById('legend-error').innerText = stats.errorCount;
 
         // Recent Logs
+        const esc = function(t) { const d = document.createElement('div'); d.textContent = t; return d.innerHTML; };
         const logsContainer = document.getElementById('recent-logs-container');
         if (stats.recentLogs && stats.recentLogs.length > 0) {
           let html = '';
@@ -536,11 +553,11 @@
             html += `
               <div class="activity-card">
                 <div class="activity-header">
-                  <span>${l.templateName}</span>
-                  <span style="font-size: 10px; color: var(--secondary);">${badge}</span>
+                  <span>${esc(l.templateName)}</span>
+                  <span style="font-size: 12px; color: var(--secondary);">${badge}</span>
                 </div>
                 <div class="activity-meta">
-                  <span>${l.timestamp}</span>
+                  <span>${esc(l.timestamp)}</span>
                   <span><strong>${l.sent}</strong> enviados | <strong>${l.errors}</strong> errores</span>
                 </div>
               </div>
