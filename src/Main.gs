@@ -130,14 +130,15 @@ function menuPreview() {
     let rowData = null;
     for (let idx = 0; idx < rows.length; idx++) {
       rowData = template.processRow(rows[idx], headers, idx + 2, extraData);
-      if (rowData) break;
+      if (rowData && !rowData.skip) break;
+      rowData = null;
     }
     if (!rowData) {
       showAlert('Sin Vista Previa', 'No se encontró ninguna fila procesable (todas las filas fueron saltadas por la plantilla).');
       return;
     }
 
-    const innerHtml = template.buildHtml(rowData);
+    const innerHtml = template.buildHtml(escapeData(rowData));
     const isObject = typeof innerHtml === 'object';
     const body = isObject ? innerHtml.content : innerHtml;
     const alertBand = isObject ? innerHtml.alertBand : null;
@@ -185,8 +186,8 @@ function menuPreview() {
           }
           .preview-header p { 
             margin: 0; 
-            font-size: 11px; 
-            opacity: 0.85; 
+            font-size: 12px; 
+            opacity: 0.9; 
             font-weight: 500;
           }
           .preview-badge {
@@ -195,7 +196,7 @@ function menuPreview() {
             backdrop-filter: blur(4px);
             padding: 4px 12px;
             border-radius: 999px;
-            font-size: 11px;
+            font-size: 12px;
             font-weight: 600;
             color: #ffffff;
           }
@@ -239,6 +240,8 @@ function menuPreview() {
             background: #e2e8f0;
             color: #0f172a;
           }
+          .btn-close:focus-visible { outline: 2px solid #1d71b8; outline-offset: 2px; }
+          @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
         </style>
       </head>
       <body>
@@ -346,29 +349,21 @@ function _executeBatch(asDraft, overrides) {
     template.prepareExtraData(rows, headers, extraData);
   }
 
-  // Track rows with terminal status so we can preserve them after the batch.
-  // sendBatch writes "SALTADO" for any null return from processFn, which would
-  // overwrite existing "ENVIADO" statuses and cause duplicate sends on future runs.
-  const terminalRowIndices = new Set();
+  // Rows already ENVIADO/SALTADO (and BORRADOR when drafting) are never touched:
+  // sendBatch skips them and leaves their status cell as is.
+  // Fully blank rows are ignored too (no data, nothing to report).
+  const isDone = row => isTerminalStatus(row[statusCol - 1], asDraft) ||
+    row.every((c, k) => k === statusCol - 1 || c === '');
 
   const processFn = (row, i) => {
     const rowIndex = i + 2;
-    const currentStatus = String(row[statusCol - 1] || '').toLowerCase();
-
-    // Terminal states: never re-process these rows.
-    // - enviado / borrador: already dispatched
-    // - saltado: template explicitly skipped (missing data, etc.) — clear manually to retry
-    // ERROR and empty statuses are re-processable so users can fix data and retry.
-    if (currentStatus.includes('enviado') || currentStatus.includes('borrador') || currentStatus.includes('saltado')) {
-      terminalRowIndices.add(i);
-      return null;
-    }
 
     try {
       const data = template.processRow(row, headers, rowIndex, extraData);
       if (!data) return null;
+      if (data.skip) return `SALTADO: ${data.reason}`;
 
-      const innerHtml = template.buildHtml(data);
+      const innerHtml = template.buildHtml(escapeData(data));
       const isObject = typeof innerHtml === 'object';
       const body = isObject ? innerHtml.content : innerHtml;
       const extraNote = (overrides && overrides.extraNote) || (isObject ? innerHtml.extraNote : null);
@@ -381,8 +376,15 @@ function _executeBatch(asDraft, overrides) {
         extraNote: extraNote
       });
 
-      // Recipient selection
+      // Recipient selection + validation (before any side effect)
       const recipient = data.to || data.correo;
+      const recipients = String(recipient || '').split(/[,;]/).map(e => e.trim()).filter(Boolean);
+      if (recipients.length === 0 || !recipients.every(isValidEmail)) {
+        return `ERROR: correo inválido en fila ${rowIndex}: ${recipient}`;
+      }
+
+      // Side effects (e.g. Drive sharing) only for real sends, never for drafts.
+      if (!asDraft && typeof template.beforeSend === 'function') template.beforeSend(data);
       
       // CC/BCC calculation: Overrides > Template Data > Config
       const cc = (overrides && overrides.cc) || data.cc || config.cc;
@@ -408,7 +410,13 @@ function _executeBatch(asDraft, overrides) {
     asDraft: asDraft,
     batchLimit: (overrides && overrides.batchLimit) ? parseInt(overrides.batchLimit) : null,
     sleepEvery: 20,
-    sleepMs: 1000
+    sleepMs: 1000,
+    isDone: isDone,
+    deadline: Date.now() + 270000,
+    // Save statuses as we go: a timeout mid-batch must not lose track of sent emails.
+    onFlush: function(start, statuses) {
+      batchUpdateColumn(sheet, 2 + start, statusCol, statuses);
+    }
   };
 
   // Toast progress notifications (LOG-02)
@@ -421,18 +429,6 @@ function _executeBatch(asDraft, overrides) {
   };
 
   const results = sendBatch(rows, processFn, options);
-
-  // Restore original statuses for terminal rows so we never overwrite
-  // "ENVIADO (fecha)" or "SALTADO" with a new "SALTADO" entry.
-  const finalStatuses = results.statuses.map(function(status, i) {
-    if (terminalRowIndices.has(i)) {
-      return [String(rows[i][statusCol - 1] || '')];
-    }
-    return status;
-  });
-
-  // Update statuses
-  batchUpdateColumn(sheet, 2, statusCol, finalStatuses);
 
   // Append to persistent Log sheet (LOG-01)
   _appendLogEntry({
@@ -448,6 +444,9 @@ function _executeBatch(asDraft, overrides) {
   });
 
   showResult(results.processed, results.errors);
+  if (results.timedOut) {
+    showAlert('Lote incompleto', 'Se alcanzó el tiempo máximo de ejecución. Las filas restantes siguen pendientes: vuelva a ejecutar el envío para continuar.');
+  }
 
   SpreadsheetApp.getActiveSpreadsheet().toast(
     'Proceso finalizado: ' + results.processed + ' enviados, ' + results.errors + ' errores.',
@@ -734,9 +733,19 @@ function _showSendDialog(initialMode) {
 function executeBatchFromDialog(formData) {
   if (formData.mode === 'test') {
     _executeTestSend(formData);
-  } else {
-    const asDraft = (formData.mode === 'draft');
-    _executeBatch(asDraft, formData);
+    return;
+  }
+
+  // One batch at a time: a double click or a second editor would otherwise send everything twice.
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(5000)) {
+    showAlert('Envío en curso', 'Ya hay otro envío ejecutándose en este documento. Espere a que termine e intente de nuevo.');
+    return;
+  }
+  try {
+    _executeBatch(formData.mode === 'draft', formData);
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -779,14 +788,15 @@ function _executeTestSend(formData) {
     let rowData = null;
     for (let idx = 0; idx < rows.length; idx++) {
       rowData = template.processRow(rows[idx], headers, idx + 2, extraData);
-      if (rowData) break;
+      if (rowData && !rowData.skip) break;
+      rowData = null;
     }
     if (!rowData) {
       showAlert('Sin Datos Procesables', 'No se encontró ninguna fila procesable para generar la prueba.');
       return;
     }
 
-    const innerHtml = template.buildHtml(rowData);
+    const innerHtml = template.buildHtml(escapeData(rowData));
     const isObject = typeof innerHtml === 'object';
     const body = isObject ? innerHtml.content : innerHtml;
     const alertBand = isObject ? innerHtml.alertBand : null;
@@ -851,9 +861,9 @@ function getPreflightData() {
   if (totalDataRows > 0 && statusIdx !== undefined) {
     var statusValues = sheet.getRange(2, statusIdx + 1, totalDataRows, 1).getValues();
     for (var r = 0; r < statusValues.length; r++) {
-      var st = String(statusValues[r][0] || '').toLowerCase();
-      // Processable: empty (never sent) or error (fixable). Terminal states are excluded.
-      if (!st || st.includes('error')) {
+      // Same rule as _executeBatch (send mode); drafts count as processable.
+      const stText = String(statusValues[r][0] || '').trim().toLowerCase();
+      if (!isTerminalStatus(stText, false) && !stText.startsWith('saltado')) {
         processableCount++;
       }
     }

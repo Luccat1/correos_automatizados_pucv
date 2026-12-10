@@ -111,14 +111,74 @@ function ensureColumn(sheet, headers, columnName) {
 
 /**
  * Writes a 2D array of values to a single column starting at startRow.
+ * A `null` entry means "leave this cell untouched" (keeps formulas and manual edits).
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
  * @param {number} startRow - 1-based start row.
  * @param {number} colIndex1Based - 1-based column index.
- * @param {Array.<Array>} values2DArray - 2D array [[val1], [val2], ...].
+ * @param {Array.<Array|null>} values2DArray - [[val1], null, [val3], ...].
  */
 function batchUpdateColumn(sheet, startRow, colIndex1Based, values2DArray) {
-  if (values2DArray.length === 0) return;
-  sheet.getRange(startRow, colIndex1Based, values2DArray.length, 1).setValues(values2DArray);
+  let i = 0;
+  while (i < values2DArray.length) {
+    if (values2DArray[i] === null) { i++; continue; }
+    let j = i;
+    while (j < values2DArray.length && values2DArray[j] !== null) j++;
+    sheet.getRange(startRow + i, colIndex1Based, j - i, 1).setValues(values2DArray.slice(i, j));
+    i = j;
+  }
+}
+
+/**
+ * Escapes text for safe insertion into HTML (sheet data must never be trusted as markup).
+ * Non-strings are returned unchanged.
+ * @param {*} value
+ * @returns {*}
+ */
+function escapeHtml(value) {
+  if (typeof value !== 'string') return value;
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/**
+ * Returns a copy of a processRow result with every string escaped (recurses into plain
+ * arrays and objects). Pass the copy to template.buildHtml; keep the original for `to`, `cc`, attachments.
+ * @param {*} data
+ * @returns {*}
+ */
+function escapeData(data) {
+  if (typeof data === 'string') return escapeHtml(data);
+  if (Array.isArray(data)) return data.map(escapeData);
+  if (data && Object.getPrototypeOf(data) === Object.prototype) {
+    const out = {};
+    Object.keys(data).forEach(k => { out[k] = k === 'attachments' ? data[k] : escapeData(data[k]); });
+    return out;
+  }
+  return data;
+}
+
+/**
+ * Returned by processRow to skip a row and say why. The reason is written to the status
+ * column as "SALTADO: <reason>". Skipped rows are re-evaluated on the next run.
+ * @param {string} reason
+ * @returns {{skip: boolean, reason: string}}
+ */
+function skipRow(reason) {
+  return { skip: true, reason: reason };
+}
+
+/**
+ * True when a status cell means "never touch this row again".
+ * ENVIADO always; BORRADOR only while creating drafts (a draft can still be sent for real).
+ * SALTADO, ERROR, "LÍMITE ALCANZADO" and empty are re-evaluated (cheap: no side effects before beforeSend).
+ * @param {*} status
+ * @param {boolean} [asDraft]
+ * @returns {boolean}
+ */
+function isTerminalStatus(status, asDraft) {
+  const st = String(status || '').trim().toLowerCase();
+  if (st.startsWith('enviado')) return true;
+  return !!asDraft && st.startsWith('borrador');
 }
 
 /**
@@ -171,7 +231,9 @@ function extractFirstName(fullName, fallback) {
  */
 function formatDateEs(value) {
   if (!(value instanceof Date)) {
-    const parsed = new Date(value);
+    // "2026-10-27" parses as UTC midnight = the day before in Chile; build it in local time.
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value).trim());
+    const parsed = iso ? new Date(+iso[1], iso[2] - 1, +iso[3]) : new Date(value);
     if (isNaN(parsed.getTime())) return String(value);
     value = parsed;
   }
@@ -264,72 +326,105 @@ function _getAliasesCache() {
 /**
  * Orchestrates batch sending with throttling and quota protection.
  * @param {Array.<Array>} rows - Data rows to process.
- * @param {Function} processFn - Callback (row, index) => { to, subject, htmlBody, plainBody, cc, bcc } | null
+ * @param {Function} processFn - Callback (row, index) => { to, subject, htmlBody, plainBody, cc, bcc } | null | string (error status)
  * @param {Object} options - Config options.
+ * @param {Function} [options.isDone] - (row) => true for rows that must not be touched; their status stays null.
+ * @param {number} [options.deadline] - Date.now() value after which no new row is started.
+ * @param {Function} [options.onFlush] - (startIndex, statuses) called after every send and at the end, so
+ *   statuses are saved even if the script is killed mid-batch.
  * @param {Function} [options.onProgress] - Callback(current, total, sent, errors) called at each throttle interval.
- * @returns {Object} { processed: number, errors: number, statuses: Array.<Array> }
+ * @returns {Object} { processed: number, errors: number, statuses: Array.<Array|null> } (null = untouched row)
  */
 function sendBatch(rows, processFn, options) {
   let processed = 0;
   let errors = 0;
   const statuses = [];
+  let flushed = 0;
+  let timedOut = false;
+
+  const flush = () => {
+    if (typeof options.onFlush === 'function' && statuses.length > flushed) {
+      options.onFlush(flushed, statuses.slice(flushed));
+    }
+    flushed = statuses.length;
+  };
 
   // Read quota once before the loop; decrement it locally after each successful
   // send to avoid one MailApp.getRemainingDailyQuota() API call per row.
-  let remainingQuota = MailApp.getRemainingDailyQuota();
+  // Drafts do not use sending quota.
+  let remainingQuota = options.asDraft ? Infinity : MailApp.getRemainingDailyQuota();
 
-  for (let i = 0; i < rows.length; i++) {
-    // Check batch limit
-    if (options.batchLimit && processed >= options.batchLimit) {
-      console.info("Batch limit reached.");
-      statuses.push(["LÍMITE ALCANZADO"]);
-      continue;
-    }
-
-    // Check quota protection
-    if (remainingQuota < 5) {
-      console.error("Quota nearly exhausted. Stopping batch.");
-      statuses.push(["ERROR: QUOTA INSUFICIENTE"]);
-      continue;
-    }
-
-    const rowData = processFn(rows[i], i);
-    if (!rowData) {
-      statuses.push(["SALTADO"]);
-      continue;
-    }
-    if (typeof rowData === 'string') {
-      statuses.push([rowData]);
-      continue;
-    }
-
-    const result = sendEmail({
-      ...rowData,
-      senderName: options.senderName,
-      senderAlias: options.senderAlias,
-      asDraft: options.asDraft
-    });
-
-    if (result.success) {
-      const statusText = result.mode === 'draft' ? "BORRADOR CREADO" : "ENVIADO";
-      statuses.push([`${statusText} (${result.timestamp})`]);
-      processed++;
-      remainingQuota--;
-    } else {
-      statuses.push([`ERROR: ${result.error}`]);
-      errors++;
-    }
-
-    // Throttling + progress callback (LOG-02)
-    if (options.sleepEvery && (i + 1) % options.sleepEvery === 0) {
-      if (typeof options.onProgress === 'function') {
-        options.onProgress(i + 1, rows.length, processed, errors);
+  try {
+    for (let i = 0; i < rows.length; i++) {
+      // Rows already sent/skipped: never touched, whatever limit or quota says.
+      if (typeof options.isDone === 'function' && options.isDone(rows[i])) {
+        statuses.push(null);
+        continue;
       }
-      Utilities.sleep(options.sleepMs || 1000);
+
+      // Stop cleanly before Apps Script kills the run (6 min); remaining rows stay untouched.
+      if (options.deadline && Date.now() > options.deadline) {
+        timedOut = true;
+        statuses.push(null);
+        continue;
+      }
+
+      // Check batch limit
+      if (options.batchLimit && processed >= options.batchLimit) {
+        console.info("Batch limit reached.");
+        statuses.push(["LÍMITE ALCANZADO"]);
+        continue;
+      }
+
+      // Check quota protection
+      if (remainingQuota < 5) {
+        console.error("Quota nearly exhausted. Stopping batch.");
+        statuses.push(["ERROR: QUOTA INSUFICIENTE"]);
+        continue;
+      }
+
+      const rowData = processFn(rows[i], i);
+      if (!rowData) {
+        statuses.push(["SALTADO"]);
+        continue;
+      }
+      if (typeof rowData === 'string') {
+        statuses.push([rowData]);
+        continue;
+      }
+
+      const result = sendEmail({
+        ...rowData,
+        senderName: options.senderName,
+        senderAlias: options.senderAlias,
+        asDraft: options.asDraft
+      });
+
+      if (result.success) {
+        const statusText = result.mode === 'draft' ? "BORRADOR CREADO" : "ENVIADO";
+        statuses.push([`${statusText} (${result.timestamp})`]);
+        processed++;
+        remainingQuota--;
+      } else {
+        statuses.push([`ERROR: ${result.error}`]);
+        errors++;
+      }
+
+      flush(); // one small write per email: a kill never loses more than the email in flight
+
+      // Throttling + progress callback (LOG-02)
+      if (options.sleepEvery && (i + 1) % options.sleepEvery === 0) {
+        if (typeof options.onProgress === 'function') {
+          options.onProgress(i + 1, rows.length, processed, errors);
+        }
+        Utilities.sleep(options.sleepMs || 1000);
+      }
     }
+  } finally {
+    flush();
   }
 
-  return { processed, errors, statuses };
+  return { processed, errors, statuses, timedOut };
 }
 
 /**
@@ -358,7 +453,7 @@ function shareFileAsViewer(fileId, email) {
 function buildEmailLayout(options) {
   const logoUrl = options.logoUrl || DEFAULT_LOGO_URL;
   const logoAlt = options.logoAlt || "PUCV";
-  const headerTitle = options.headerTitle || "UNIDAD DE EVALUACIÓN DOCENTE CELE";
+  const headerTitle = escapeHtml(options.headerTitle || "UNIDAD DE EVALUACIÓN DOCENTE CELE");
   const footerLines = options.footerLines || ["Pontificia Universidad Católica de Valparaíso", "Dirección General de Asuntos Internacionales"];
   const headerColor = options.headerColor || COLORS.primary;
 
@@ -376,7 +471,7 @@ function buildEmailLayout(options) {
 
   const extraNoteHtml = options.extraNote
     ? `<div style="background-color: #fefce8; border: 1px solid #fef08a; border-left: 4px solid #eab308; border-radius: 0 8px 8px 0; padding: 16px 18px; margin-top: 25px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; color: #713f12; line-height: 1.55; box-shadow: 0 1px 3px rgba(234,179,8,0.05); white-space: pre-line;">
-         <strong style="color: #854d0e; display: inline-block; margin-bottom: 4px;"><span aria-hidden="true">&#128204;</span> Nota adicional:</strong><br>${options.extraNote}
+         <strong style="color: #854d0e; display: inline-block; margin-bottom: 4px;"><span aria-hidden="true">&#128204;</span> Nota adicional:</strong><br>${escapeHtml(options.extraNote)}
        </div>`
     : "";
 
@@ -556,4 +651,40 @@ function showResult(processed, errors) {
                   `• Errores encontrados: ${errors}\n\n` +
                   `Revisa la columna de estado para más detalles.`;
   showAlert(title, message);
+}
+
+/**
+ * Regression test: rows already ENVIADO must never be overwritten, even past the batch limit.
+ * Run from the GAS editor and check the Execution Log.
+ */
+function testStatusProtection() {
+  const check = (cond, msg) => { if (!cond) throw new Error('FAIL: ' + msg); };
+
+  check(isTerminalStatus('ENVIADO (2026-01-01)'), 'enviado is terminal');
+  check(!isTerminalStatus('SALTADO: sin alumnos'), 'saltado is re-evaluated');
+  check(escapeHtml('<b>&"') === '&lt;b&gt;&amp;&quot;', 'escapeHtml');
+  check(escapeData({ a: ['<i>'], to: 'x@y.cl' }).a[0] === '&lt;i&gt;', 'escapeData recurses');
+  check(!isTerminalStatus('ERROR: ya enviado antes'), 'error mentioning enviado is retryable');
+  check(!isTerminalStatus('LÍMITE ALCANZADO'), 'limit is retryable');
+  check(!isTerminalStatus('BORRADOR CREADO (x)', false), 'draft is retryable when sending');
+  check(isTerminalStatus('BORRADOR CREADO (x)', true), 'draft is terminal when drafting');
+
+  const realSend = globalThis.sendEmail;
+  const saved = [];
+  try {
+    globalThis.sendEmail = function() { return { success: true, mode: 'draft', timestamp: 't' }; };
+    const rows = [['a'], ['ENVIADO (x)'], ['b'], ['c']];
+    const res = sendBatch(rows, row => ({ to: 'x@y.cl' }), {
+      asDraft: true,
+      batchLimit: 1,
+      isDone: row => isTerminalStatus(row[0], true),
+      onFlush: (start, sts) => saved.push([start, sts.length])
+    });
+    check(res.statuses[1] === null, 'sent row left untouched past the limit');
+    check(res.statuses[3][0] === 'LÍMITE ALCANZADO', 'later pending row marked as limit');
+    check(saved.length > 0, 'statuses flushed');
+  } finally {
+    globalThis.sendEmail = realSend;
+  }
+  Logger.log('ALL TESTS PASSED: testStatusProtection');
 }

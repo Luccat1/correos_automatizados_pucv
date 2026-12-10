@@ -1,3 +1,0 @@
-# Journal
-
-> Development log entries.

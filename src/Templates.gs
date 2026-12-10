@@ -81,16 +81,8 @@ const certificateTemplate = {
     const correo = requiredCell(row, headers['correo'], 'Correo', rowIndex);
     const enlace = requiredCell(row, headers['enlace'], 'Enlace', rowIndex);
 
-    // Extract file ID and share
-    const fileId = extractFileId(enlace);
-    if (fileId) {
-      const shareResult = shareFileAsViewer(fileId, correo);
-      if (!shareResult.success) {
-        throw new Error('No se pudo compartir el archivo ' + fileId + (shareResult.error ? ': ' + shareResult.error : ''));
-      }
-    }
-
     return {
+      fileId: extractFileId(enlace),
       nombre: nombre,
       apellido: apellido,
       correo: correo,
@@ -98,6 +90,18 @@ const certificateTemplate = {
       firstName: extractFirstName(nombre, "estudiante"),
       programName: (extraData && extraData.configExtras && extraData.configExtras.program_name) || this.defaults?.programName
     };
+  },
+
+  /**
+   * Side effect run by _executeBatch right before a real send (never for previews, tests or drafts).
+   * @param {Object} data - Result of processRow.
+   */
+  beforeSend: function(data) {
+    if (!data.fileId) return;
+    const shareResult = shareFileAsViewer(data.fileId, data.correo);
+    if (!shareResult.success) {
+      throw new Error('No se pudo compartir el archivo ' + data.fileId + (shareResult.error ? ': ' + shareResult.error : ''));
+    }
   },
 
   /**
@@ -317,7 +321,10 @@ const placementTestTemplate = {
     let attachments = [];
     if (pdfId) {
       try {
-        attachments = [DriveApp.getFileById(pdfId).getAs('application/pdf')];
+        // Same PDF for every row: fetch it once per run.
+        const cache = extraData ? (extraData.pdfCache = extraData.pdfCache || {}) : {};
+        cache[pdfId] = cache[pdfId] || DriveApp.getFileById(pdfId).getAs('application/pdf');
+        attachments = [cache[pdfId]];
       } catch (e) {
         throw new Error(`Fila ${rowIndex}: No se pudo obtener el archivo PDF (ID: "${pdfId}"). Verifica que el valor en "pdf_attachment_id" sea correcto y que tengas permisos de lectura en Google Drive. (Detalle: ${e.message})`);
       }
@@ -391,7 +398,7 @@ const placementFollowupTemplate = {
   processRow: function(row, headers, rowIndex, extraData) {
     // Only process rows where "Completado" has any value
     const completado = safeCell(row, headers['completado']);
-    if (!completado) return null;
+    if (!completado) return skipRow('sin valor en "Completado"');
 
     const nombre = requiredCell(row, headers['nombre'], 'Nombre', rowIndex);
     const correo = requiredCell(row, headers['correo'], 'Correo', rowIndex);
@@ -533,13 +540,8 @@ const reportDeliveryTemplate = {
       throw new Error('Profesor no encontrado en Directorio: ' + professorName);
     }
 
-    // Share report with professor and check result
-    const shareResult = shareFileAsViewer(docId, lookup.email);
-    if (!shareResult.success) {
-      throw new Error('No se pudo compartir el archivo ' + docId + (shareResult.error ? ': ' + shareResult.error : ''));
-    }
-
     return {
+      docId,
       to: lookup.email,
       cc: lookup.cc,
       professorName,
@@ -547,6 +549,14 @@ const reportDeliveryTemplate = {
       reportUrl,
       firstName: extractFirstName(professorName) // No fallback needed for professor
     };
+  },
+
+  /** Shares the report right before a real send (never for previews, tests or drafts). */
+  beforeSend: function(data) {
+    const shareResult = shareFileAsViewer(data.docId, data.to);
+    if (!shareResult.success) {
+      throw new Error('No se pudo compartir el archivo ' + data.docId + (shareResult.error ? ': ' + shareResult.error : ''));
+    }
   },
 
   buildHtml: function(data) {
@@ -666,7 +676,7 @@ const classStartStudentsTemplate = {
 
   processRow: function(row, headers, rowIndex, extraData) {
     const esProfesor = String(safeCell(row, headers['es_profesor']) || '0').trim() === '1';
-    if (esProfesor) return null;
+    if (esProfesor) return skipRow('es profesor (usa la plantilla de profesores)');
 
     // nombre is required: a blank name is a data-quality error. firstName falls back to the
     // 'estudiante' literal, but we want operators to fix their data rather than silently skip.
@@ -724,7 +734,7 @@ function testClassStartStudentsProcessRow() {
   // Test 1: student row is processed
   const studentRow = ['Ana García', 'ana@test.com', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', new Date('2026-04-01'), 0];
   const r1 = classStartStudentsTemplate.processRow(studentRow, headers, 2, {});
-  if (r1 === null) throw new Error('FAIL test 1: student row should not return null');
+  if (r1.skip) throw new Error('FAIL test 1: student row should not return null');
   if (r1.correo !== 'ana@test.com') throw new Error('FAIL test 1: wrong correo — got: ' + r1.correo);
   if (r1.nombreProfesor !== 'Prof. Smith') throw new Error('FAIL test 1: wrong nombreProfesor — got: ' + r1.nombreProfesor);
   if (!r1.firstName) throw new Error('FAIL test 1: firstName should not be empty — got: ' + r1.firstName);
@@ -732,14 +742,14 @@ function testClassStartStudentsProcessRow() {
 
   // Test 2: professor row (number 1) is skipped
   const profRow = ['Prof. Smith', 'smith@pucv.cl', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', '', 1];
-  if (classStartStudentsTemplate.processRow(profRow, headers, 3, {}) !== null) {
+  if (classStartStudentsTemplate.processRow(profRow, headers, 3, {}).skip !== true) {
     throw new Error('FAIL test 2: professor row should return null');
   }
   Logger.log('PASS test 2: professor row (number 1) skipped');
 
   // Test 3: professor row (string "1") is also skipped — GAS can return strings from Text-formatted cells
   const profRowStr = ['Prof. Smith', 'smith@pucv.cl', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', '', '1'];
-  if (classStartStudentsTemplate.processRow(profRowStr, headers, 4, {}) !== null) {
+  if (classStartStudentsTemplate.processRow(profRowStr, headers, 4, {}).skip !== true) {
     throw new Error('FAIL test 3: professor row with string "1" should return null');
   }
   Logger.log('PASS test 3: professor row (string "1") skipped');
@@ -809,7 +819,7 @@ const classStartProfessorTemplate = {
 
   processRow: function(row, headers, rowIndex, extraData) {
     const esProfesor = String(safeCell(row, headers['es_profesor']) || '0').trim() === '1';
-    if (!esProfesor) return null;
+    if (!esProfesor) return skipRow('no es profesor');
 
     const nombre  = requiredCell(row, headers['nombre'],  'Nombre',  rowIndex);
     const correo  = requiredCell(row, headers['correo'],  'Correo',  rowIndex);
@@ -822,7 +832,7 @@ const classStartProfessorTemplate = {
     const key = _makeCourseKey(idioma, nivel, horario);
     const students = (extraData.courseGroups && extraData.courseGroups[key]) || [];
 
-    if (students.length === 0) return null; // No matching students — skip this professor row
+    if (students.length === 0) return skipRow('sin estudiantes coincidentes para ' + key);
 
     return {
       nombre, correo, idioma, nivel, horario, sala,
@@ -969,15 +979,15 @@ function testMakeCourseKey() {
 function testClassStartProfessorTemplate() {
   const headers = {
     nombre: 0, correo: 1, idioma: 2, nivel: 3,
-    horario: 4, sala: 5, nombre_profesor: 6, correo_profesor: 7, es_profesor: 8
+    horario: 4, sala: 5, nombre_profesor: 6, correo_profesor: 7, es_profesor: 8, fecha_inicio: 9
   };
 
   const rows = [
-    ['Ana García',   'ana@test.com',   'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0],
-    ['Bob Torres',   'bob@test.com',   'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0],
-    ['Prof. Smith',  'smith@pucv.cl',  'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 1],
-    ['Carmen López', 'carmen@test.com','Alemán',  'B1', 'V 10-12', 'F202', 'Prof. Braun', 'braun@pucv.cl', 0],
-    ['Prof. Braun',  'braun@pucv.cl',  'Alemán',  'B1', 'V 10-12', 'F202', 'Prof. Braun', 'braun@pucv.cl', 1],
+    ['Ana García',   'ana@test.com',   'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0, '2026-10-27'],
+    ['Bob Torres',   'bob@test.com',   'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0, '2026-10-27'],
+    ['Prof. Smith',  'smith@pucv.cl',  'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 1, '2026-10-27'],
+    ['Carmen López', 'carmen@test.com','Alemán',  'B1', 'V 10-12', 'F202', 'Prof. Braun', 'braun@pucv.cl', 0, '2026-10-27'],
+    ['Prof. Braun',  'braun@pucv.cl',  'Alemán',  'B1', 'V 10-12', 'F202', 'Prof. Braun', 'braun@pucv.cl', 1, '2026-10-27'],
   ];
 
   const extraData = { configExtras: {} };
@@ -996,20 +1006,20 @@ function testClassStartProfessorTemplate() {
   Logger.log('PASS test 2: Inglés A2 group has 2 students');
 
   // Test 3: student rows return null for the professor template
-  if (classStartProfessorTemplate.processRow(rows[0], headers, 2, extraData) !== null) {
+  if (classStartProfessorTemplate.processRow(rows[0], headers, 2, extraData).skip !== true) {
     throw new Error('FAIL test 3: student row should return null');
   }
   Logger.log('PASS test 3: student row skipped by professor template');
 
   // Test 3b: professor row with string "1" is also processed (not skipped) by the professor template
-  const profRowStr = ['Prof. Smith', 'smith@pucv.cl', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', '1'];
+  const profRowStr = ['Prof. Smith', 'smith@pucv.cl', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', '1', '2026-10-27'];
   const profDataStr = classStartProfessorTemplate.processRow(profRowStr, headers, 5, extraData);
-  if (profDataStr === null) throw new Error('FAIL test 3b: professor row with string "1" should NOT return null');
+  if (profDataStr.skip) throw new Error('FAIL test 3b: professor row with string "1" should NOT return null');
   Logger.log('PASS test 3b: professor row with string "1" is correctly identified as professor');
 
   // Test 4: professor row returns data with correct student list
   const profData = classStartProfessorTemplate.processRow(rows[2], headers, 4, extraData);
-  if (profData === null) throw new Error('FAIL test 4: professor row should return data');
+  if (profData.skip) throw new Error('FAIL test 4: professor row should return data');
   if (profData.students.length !== 2) throw new Error('FAIL test 4: expected 2 students, got ' + profData.students.length);
   if (profData.idioma !== 'Inglés') throw new Error('FAIL test 4: wrong idioma — got: ' + profData.idioma);
   Logger.log('PASS test 4: professor row returns data with 2-student list');
@@ -1018,14 +1028,14 @@ function testClassStartProfessorTemplate() {
   // Setup: two students for Inglés/A2, one professor for a completely different course.
   // This proves the lookup is isolated by course key, not just the empty-map case.
   const rowsIsolated = [
-    ['Ana García', 'ana@test.com', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0],
-    ['Bob Torres', 'bob@test.com', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0],
-    ['Prof. Solo',  'solo@pucv.cl', 'Japonés', 'N1', 'S 9-11', 'G303', 'Prof. Solo',  'solo@pucv.cl',  1],
+    ['Ana García', 'ana@test.com', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0, '2026-10-27'],
+    ['Bob Torres', 'bob@test.com', 'Inglés', 'A2', 'L-J 8-9', 'E101', 'Prof. Smith', 'smith@pucv.cl', 0, '2026-10-27'],
+    ['Prof. Solo',  'solo@pucv.cl', 'Japonés', 'N1', 'S 9-11', 'G303', 'Prof. Solo',  'solo@pucv.cl',  1, '2026-10-27'],
   ];
   const extraDataIsolated = { configExtras: {} };
   classStartProfessorTemplate.prepareExtraData(rowsIsolated, headers, extraDataIsolated);
   const soloResult = classStartProfessorTemplate.processRow(rowsIsolated[2], headers, 4, extraDataIsolated);
-  if (soloResult !== null) throw new Error('FAIL test 5: professor with no matching students should return null');
+  if (!soloResult.skip) throw new Error('FAIL test 5: professor with no matching students should return null');
   Logger.log('PASS test 5: professor with no matching students returns null (key isolation verified)');
 
   Logger.log('ALL TESTS PASSED: testClassStartProfessorTemplate');
@@ -1058,7 +1068,8 @@ function testProcessRowErrorPaths() {
 
     const certHeaders = { nombre: 0, correo: 1, enlace: 2 };
     const certRow = ['Ana García', 'ana@test.com', 'https://drive.google.com/file/d/FAKE_FILE_ID_123456789012/view'];
-    certificateTemplate.processRow(certRow, certHeaders, 2, {});
+    const certData = certificateTemplate.processRow(certRow, certHeaders, 2, {});
+    certificateTemplate.beforeSend(certData);
   } catch (e) {
     certThrew = true;
     certMessage = e.message;
@@ -1067,7 +1078,7 @@ function testProcessRowErrorPaths() {
     delete globalThis._origShareFileAsViewer;
   }
 
-  if (!certThrew) throw new Error('FAIL cert test: processRow should throw when shareFileAsViewer fails');
+  if (!certThrew) throw new Error('FAIL cert test: beforeSend should throw when shareFileAsViewer fails');
   if (!certMessage.includes('No se pudo compartir')) {
     throw new Error('FAIL cert test: error message should mention "No se pudo compartir", got: ' + certMessage);
   }
