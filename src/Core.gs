@@ -169,7 +169,7 @@ function skipRow(reason) {
 
 /**
  * True when a status cell means "never touch this row again".
- * ENVIADO always; BORRADOR only while creating drafts (a draft can still be sent for real).
+ * ENVIADO and legacy bare SALTADO always; BORRADOR only while creating drafts (a draft can still be sent for real).
  * SALTADO, ERROR, "LÍMITE ALCANZADO" and empty are re-evaluated (cheap: no side effects before beforeSend).
  * @param {*} status
  * @param {boolean} [asDraft]
@@ -177,7 +177,9 @@ function skipRow(reason) {
  */
 function isTerminalStatus(status, asDraft) {
   const st = String(status || '').trim().toLowerCase();
-  if (st.startsWith('enviado')) return true;
+  // Bare "saltado" is the legacy status (old versions overwrote sent rows with it): keep it final.
+  // New skips are "SALTADO: <reason>" and are re-evaluated.
+  if (st.startsWith('enviado') || st === 'saltado') return true;
   return !!asDraft && st.startsWith('borrador');
 }
 
@@ -661,7 +663,8 @@ function testStatusProtection() {
   const check = (cond, msg) => { if (!cond) throw new Error('FAIL: ' + msg); };
 
   check(isTerminalStatus('ENVIADO (2026-01-01)'), 'enviado is terminal');
-  check(!isTerminalStatus('SALTADO: sin alumnos'), 'saltado is re-evaluated');
+  check(!isTerminalStatus('SALTADO: sin alumnos'), 'skip with reason is re-evaluated');
+  check(isTerminalStatus('SALTADO'), 'legacy bare saltado stays final');
   check(escapeHtml('<b>&"') === '&lt;b&gt;&amp;&quot;', 'escapeHtml');
   check(escapeData({ a: ['<i>'], to: 'x@y.cl' }).a[0] === '&lt;i&gt;', 'escapeData recurses');
   check(!isTerminalStatus('ERROR: ya enviado antes'), 'error mentioning enviado is retryable');
