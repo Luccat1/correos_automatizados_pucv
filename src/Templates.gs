@@ -649,7 +649,7 @@ const surveyTemplate = {
     ['CÓMO OBTENER survey_url', '', ''],
     ['Paso 1', 'En Forms: menú ⋮ → Obtener vínculo prellenado', ''],
     ['Paso 2', 'En "Código de curso" escriba {codigo} (con llaves) y pulse Obtener vínculo', ''],
-    ['Paso 3', 'Copie el enlace completo en Config → survey_url', ''],
+    ['Paso 3', 'Copie el enlace completo en Config → survey_url. Forms lo muestra como %7Bcodigo%7D: es lo mismo y funciona', ''],
     ['', '', ''],
     ['RECORDATORIO', 'A los 3 días, elija la plantilla "Recordatorio de Encuesta". Va a todo el curso y usa su propia columna de estado', '']
   ],
@@ -673,7 +673,7 @@ const surveyTemplate = {
     return {
       nombre, correo,
       firstName: extractFirstName(nombre, "estudiante"),
-      surveyUrl: baseUrl.split('{codigo}').join(encodeURIComponent(String(codigo).trim())),
+      surveyUrl: baseUrl.replace(/\{codigo\}|%7Bcodigo%7D/gi, encodeURIComponent(codigo)),
       programName: extras.program_name || this.defaults.programName,
       type,
       isReminder: this.isReminder,
