@@ -557,7 +557,7 @@ function _generateSheets(templateId) {
     if (!confirm) return;
   }
 
-  const headers = [...template.requiredHeaders];
+  const headers = [...template.requiredHeaders, ...(template.optionalHeaders || [])];
   if (template.statusColumn) {
      if (!headers.includes(template.statusColumn)) headers.push(template.statusColumn);
   } else if (!headers.includes('Estado_Envio')) {
@@ -576,6 +576,19 @@ function _generateSheets(templateId) {
   dataSheet.getRange(1, 1, 1, finalHeaders.length).setFontWeight('bold').setBackground('#d9ead3');
   dataSheet.setFrozenRows(1);
   dataSheet.autoResizeColumns(1, finalHeaders.length);
+
+  // 3. Hoja de ayuda opcional (documentación: pregunta antes de sobreescribir)
+  const existingGuide = template.guideRows && ss.getSheetByName(template.guideSheet);
+  if (template.guideRows && (!existingGuide || confirmAction('Hoja Existente', `La hoja "${template.guideSheet}" ya existe. ¿Desea sobreescribirla?`))) {
+    const guide = existingGuide || ss.insertSheet(template.guideSheet);
+    guide.clear();
+    guide.getRange(1, 1, template.guideRows.length, 3).setValues(template.guideRows);
+    template.guideRows.forEach((r, i) => {
+      if (r[0] && !r[1]) guide.getRange(i + 1, 1, 1, 3).setFontWeight('bold').setBackground('#cfe2f3');
+    });
+    guide.setColumnWidth(1, 160).setColumnWidth(2, 460).setColumnWidth(3, 380);
+    guide.getRange(1, 1, template.guideRows.length, 3).setWrap(true).setVerticalAlignment('top');
+  }
 
   showAlert('Configuración Completada', `Se han preparado las hojas para la plantilla "${template.name}".\n\n1. Complete los valores en "Config".\n2. Llene los datos en "${dataSheetName}".`);
 }

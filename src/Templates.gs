@@ -130,9 +130,10 @@ const certificateTemplate = {
 const confirmationTemplate = {
   id: 'confirmation',
   name: 'Confirmación de Apertura',
-  description: 'Confirmación de inicio de curso con detalles de pago y descuentos.',
+  description: 'Confirmación de inicio de curso con detalles de pago. Columna opcional codigo_descuento para un código por persona.',
   requiredHeaders: ['nombre', 'correo', 'idioma', 'nivel', 'horario'],
-  configKeys: ['payment_url', 'payment_deadline', 'discount_code', 'refund_form_url'],
+  optionalHeaders: ['codigo_descuento'],
+  configKeys: ['payment_url', 'payment_deadline', 'refund_form_url'],
   senderName: 'Programa Idiomas PUCV',
   statusColumn: 'Estado',
   headerTitle: 'CONFIRMACIÓN DE APERTURA DE CURSO',
@@ -177,7 +178,7 @@ const confirmationTemplate = {
       firstName: extractFirstName(nombre, "estudiante"),
       cc,
       paymentUrl: extras.payment_url || this.defaults.paymentUrl,
-      discountCode: extras.discount_code || null,
+      discountCode: safeCell(row, headers['codigo_descuento']) || null,
       refundFormUrl: extras.refund_form_url || null
     };
   },
@@ -576,88 +577,149 @@ const reportDeliveryTemplate = {
 };
 
 /**
- * Survey Template
- * Student perception survey delivery. Survey type and certificate requirement are configurable.
+ * Survey Template — encuestas anónimas de seguimiento (inicial, intermedia, final).
+ * Tres formularios comunes a todos los cursos; el enlace trae el código de curso prellenado.
+ *
+ * Hoja de datos: nombre, correo, codigo_curso (ej. ALE-A1.1-80-2027-1-01).
  *
  * configKeys:
- *   survey_url              — URL of the survey (required in practice)
- *   program_name            — program/course name shown in the body
- *   survey_type             — label shown in the email: "inicio", "intermedia", "finalización", "otro"
- *                             Leave blank to omit the type label.
- *   deadline                — optional deadline date shown as an info box (e.g. "viernes 18 de abril")
- *   require_for_certificate — set to "si" or "true" to show the certificate-requirement warning.
- *                             Omit or set to anything else to hide it.
- *   extra_note              — optional free-text note shown in an info box
+ *   survey_url   — enlace prellenado del formulario con el marcador {codigo} donde va el código de curso
+ *                  (Forms: ⋮ → Obtener vínculo prellenado, escribir {codigo} en "Código de curso").
+ *   survey_type  — "inicial", "intermedia" o "final" (obligatorio; define duración y texto).
+ *   program_name — nombre del curso mostrado en el cuerpo
+ *   deadline     — fecha de cierre (la guía cierra 7 días después del envío)
+ *   extra_note   — nota libre opcional
  */
+const SURVEY_TYPES = {
+  inicial:    { label: 'inicial',    minutes: '3 minutos',   intro: 'Con tus respuestas podemos corregir a tiempo lo que no esté funcionando en tu curso.' },
+  intermedia: { label: 'intermedia', minutes: '2 a 3 minutos', intro: 'Vamos en la mitad del curso: con tus respuestas ajustamos lo que haga falta para la segunda parte.' },
+  final:      { label: 'final',      minutes: '5 a 6 minutos', intro: 'Con ella evaluamos el curso y la labor docente, y planificamos el próximo semestre.' }
+};
+
+// IDIOMA(3 letras)-NIVEL(A1 o A1.1)-HORAS(40|80)-AÑO-SEMESTRE(1|2)-SECCIÓN(2 dígitos)
+const SURVEY_COURSE_CODE = /^[A-Z]{3}-[A-C][1-2](\.[1-2])?-(40|80)-\d{4}-[12]-\d{2}$/;
+
+function _surveyType(raw) {
+  const t = String(raw || '').trim().toLowerCase().replace(/^encuesta\s+/, '');
+  const key = t.startsWith('inic') ? 'inicial' : t.startsWith('inter') ? 'intermedia' : t.startsWith('fin') ? 'final' : null;
+  if (!key) throw new Error('survey_type debe ser "inicial", "intermedia" o "final" (valor actual: "' + raw + '").');
+  return SURVEY_TYPES[key];
+}
+
 const surveyTemplate = {
   id: 'survey',
-  name: 'Encuesta de Percepción',
-  description: 'Solicitud de feedback sobre cursos. Tipo de encuesta, fecha límite y aviso de certificación configurables.',
-  requiredHeaders: ['nombre', 'correo'],
-  configKeys: ['survey_url', 'program_name', 'survey_type', 'deadline', 'require_for_certificate', 'extra_note'],
-  senderName: 'PUCV',
+  name: 'Encuesta de Seguimiento',
+  description: 'Encuesta anónima inicial, intermedia o final. El enlace lleva el código de curso (columna codigo_curso).',
+  requiredHeaders: ['nombre', 'correo', 'codigo_curso'],
+  configKeys: ['survey_url', 'survey_type', 'program_name', 'deadline', 'extra_note'],
+  senderName: 'Programa Idiomas PUCV',
   statusColumn: 'Estado Encuesta',
-  headerTitle: 'ENCUESTA DE PERCEPCIÓN',
-  footerLines: ['Pontificia Universidad Católica de Valparaíso'],
+  headerTitle: 'ENCUESTA DE SEGUIMIENTO',
+  footerLines: ['Programa Idiomas PUCV', 'Pontificia Universidad Católica de Valparaíso'],
+  isReminder: false,
+
+  // Hoja de ayuda que _generateSheets crea junto a Config y Datos (filas de 3 columnas; título si la fila trae solo la 1.ª)
+  guideSheet: 'Guía_Códigos',
+  guideRows: [
+    ['CÓDIGO DE CURSO', '', ''],
+    ['Formato', 'IDIOMA-NIVEL-HORAS-AÑO-SEMESTRE-SECCIÓN', 'Seis partes separadas por guion, sin espacios'],
+    ['Parte', 'Qué es', 'Ejemplo'],
+    ['IDIOMA', 'ALE alemán · FRA francés · ING inglés · ITA italiano', 'ALE'],
+    ['NIVEL', 'Nivel completo (A1) o con subnivel si el curso es una mitad (A1.1). Un curso de 80 h puede ser A1; el mismo nivel en 40 h se divide en A1.1 y A1.2', 'A1, A1.1, B1.2'],
+    ['HORAS', 'Duración del curso: 40 u 80', '80'],
+    ['AÑO', 'Año con 4 dígitos', '2027'],
+    ['SEMESTRE', '1 o 2', '1'],
+    ['SECCIÓN', 'Número de sección con 2 dígitos', '01, 02'],
+    ['Validación', 'El sistema rechaza la fila si el código no cumple el formato. Las minúsculas se pasan a mayúsculas solas', 'alemán-A1-80-2027-1-1 → error'],
+    ['Ejemplo completo 1', 'ALE-A1.1-80-2027-1-01', 'Alemán A1.1, 80 horas, 2027 semestre 1, sección 1'],
+    ['Ejemplo sin subnivel', 'ITA-A1-80-2027-1-01', 'Italiano A1 completo, 80 horas'],
+    ['Ejemplo completo 2', 'ING-B1.2-40-2027-1-02', 'Inglés B1.2, 40 horas, 2027 semestre 1, sección 2'],
+    ['', '', ''],
+    ['HOJA DE DATOS', '', ''],
+    ['nombre', 'Nombre del estudiante (solo para el saludo del correo)', 'Ana Pérez'],
+    ['correo', 'Correo del estudiante', 'ana@correo.cl'],
+    ['codigo_curso', 'Código de SU curso. Todos los de una sección llevan el mismo', 'ALE-A1.1-80-2027-1-01'],
+    ['Estado Encuesta', 'Lo completa el sistema: Enviado / error / omitido. No editar', ''],
+    ['', '', ''],
+    ['CONFIG', '', ''],
+    ['survey_type', 'inicial (inicio + 7 días) · intermedia (50 % del curso) · final (término − 10 días)', 'final'],
+    ['survey_url', 'Enlace prellenado del formulario. Escriba {codigo} donde iría el código de curso', 'https://docs.google.com/forms/d/e/XXXX/viewform?usp=pp_url&entry.123456={codigo}'],
+    ['deadline', 'Fecha de cierre (7 días después del envío), en texto', 'viernes 26 de marzo'],
+    ['', '', ''],
+    ['CÓMO OBTENER survey_url', '', ''],
+    ['Paso 1', 'En Forms: menú ⋮ → Obtener vínculo prellenado', ''],
+    ['Paso 2', 'En "Código de curso" escriba {codigo} (con llaves) y pulse Obtener vínculo', ''],
+    ['Paso 3', 'Copie el enlace completo en Config → survey_url', ''],
+    ['', '', ''],
+    ['RECORDATORIO', 'A los 3 días, elija la plantilla "Recordatorio de Encuesta". Va a todo el curso y usa su propia columna de estado', '']
+  ],
 
   defaults: {
-    surveyUrl: "https://survey.pucv.cl/example",
+    surveyUrl: "https://survey.pucv.cl/example?codigo={codigo}",
     programName: "tu curso actual"
   },
 
   processRow: function(row, headers, rowIndex, extraData) {
     const nombre = headers['nombre'] !== undefined ? safeCell(row, headers['nombre']) : '';
     const correo = requiredCell(row, headers['correo'], 'Correo', rowIndex);
-
+    const codigo = String(requiredCell(row, headers['codigo_curso'], 'Código de curso', rowIndex)).trim().toUpperCase();
+    if (!SURVEY_COURSE_CODE.test(codigo)) {
+      throw new Error('Fila ' + rowIndex + ': código de curso "' + codigo + '" inválido. Formato: IDIOMA-NIVEL-HORAS-AÑO-SEMESTRE-SECCIÓN (ej. ALE-A1.1-80-2027-1-01 o ITA-A1-80-2027-1-01).');
+    }
     const extras = extraData ? extraData.configExtras : {};
-    const requireRaw = (extras.require_for_certificate || '').trim().toLowerCase();
+    const type = _surveyType(extras.survey_type);
+    const baseUrl = extras.survey_url || this.defaults.surveyUrl;
 
     return {
       nombre, correo,
       firstName: extractFirstName(nombre, "estudiante"),
-      surveyUrl: extras.survey_url || this.defaults.surveyUrl,
+      surveyUrl: baseUrl.split('{codigo}').join(encodeURIComponent(String(codigo).trim())),
       programName: extras.program_name || this.defaults.programName,
-      surveyType: extras.survey_type ? extras.survey_type.trim() : null,
+      type,
+      isReminder: this.isReminder,
       deadline: extras.deadline ? extras.deadline.trim() : null,
-      requireForCertificate: requireRaw === 'si' || requireRaw === 'true',
       extraNote: extras.extra_note || null
     };
   },
 
   buildHtml: function(data) {
-    const url = data.surveyUrl;
-    const program = data.programName;
     const greeting = data.nombre ? `Estimado/a <strong>${data.firstName}</strong>:` : "Estimado/a estudiante:";
-
-    // Normalize survey type: strip leading "encuesta" to avoid "encuesta de percepción de Encuesta de X"
-    const rawType = data.surveyType || '';
-    const cleanType = rawType.replace(/^encuesta\s+(de\s+)?/i, '').trim();
-    const typeContext = cleanType ? ` de <strong>${cleanType}</strong>` : '';
+    const t = data.type;
 
     let content = `<p>${greeting}</p>`;
-    content += `<p>Tu opinión sobre <strong>${program}</strong> es muy importante para nosotros.</p>`;
-    content += `<p>Te pedimos completar el siguiente formulario de percepción${typeContext}:</p>`;
+    content += data.isReminder
+      ? `<p>Te recordamos la encuesta <strong>${t.label}</strong> de <strong>${data.programName}</strong>. Si ya respondiste, ¡muchas gracias!</p>`
+      : `<p>Te invitamos a responder la encuesta <strong>${t.label}</strong> de <strong>${data.programName}</strong>.</p>`;
+    content += `<p>Toma unos ${t.minutes} y es <strong>anónima</strong>: no te pedimos nombre ni correo. ${t.intro}</p>`;
 
-    content += buildButton("Responder formulario", url);
+    content += buildButton("Responder encuesta", data.surveyUrl);
 
     if (data.deadline) {
       content += buildInfoBox(`Te pedimos responder antes del <strong>${data.deadline}</strong>.`);
     }
-
-    if (data.requireForCertificate) {
-      content += buildWarningBox(`<strong>Nota importante:</strong> Recuerda que completar este formulario es un requisito para el envío de tus certificados de aprobación.`);
+    if (t.label === 'final') {
+      content += buildInfoBox(`Los comentarios sobre el/la docente se le entregan solo después de publicadas las notas finales.`);
     }
-
     if (data.extraNote) {
       content += buildInfoBox(data.extraNote);
     }
 
     content += `<p>Agradecemos de antemano tu tiempo y colaboración.</p>`;
-    content += `<p>Atentamente,<br>Dirección General de Asuntos Internacionales PUCV</p>`;
+    content += `<p>Atentamente,<br>Programa Idiomas PUCV</p>`;
 
     return content;
   }
 };
+
+// Recordatorio (día 3): va a todo el curso, con su propia columna de estado para no chocar con filas ya "Enviado".
+const surveyReminderTemplate = Object.assign({}, surveyTemplate, {
+  id: 'survey_reminder',
+  name: 'Recordatorio de Encuesta',
+  description: 'Recordatorio a todo el curso (encuesta anónima): "si ya respondiste, muchas gracias".',
+  statusColumn: 'Estado Recordatorio',
+  headerTitle: 'RECORDATORIO: ENCUESTA DE SEGUIMIENTO',
+  isReminder: true
+});
 
 /**
  * Class Start Announcement — Students
@@ -956,6 +1018,7 @@ registerTemplate(placementFollowupTemplate);
 registerTemplate(codeDeliveryTemplate);
 registerTemplate(reportDeliveryTemplate);
 registerTemplate(surveyTemplate);
+registerTemplate(surveyReminderTemplate);
 registerTemplate(classStartStudentsTemplate);
 registerTemplate(classStartProfessorTemplate);
 registerTemplate(sieleReservationTemplate);
